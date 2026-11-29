@@ -84,6 +84,9 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+    # Longest wait between header probes of the ACTIVE account while its
+    # reading has a 5h window (see ``poll_policy.plan_after_fetch``).
+    active_probe_interval_seconds: float = 90.0
 
 
 @dataclass(frozen=True)
@@ -126,7 +129,9 @@ class UsageSettings:
     (``cswap add-token``), so read its 5h/7d utilization from the rate-limit
     headers of a 1-output-token Haiku request instead. Each probe is a real,
     if tiny, request against that account's quota, sent at the normal poll
-    cadence, so it is opt-in; off leaves such accounts at "usage unavailable".
+    cadence (the active account's capped by
+    ``autoswitch.activeProbeIntervalSeconds``), so it is opt-in; off leaves
+    such accounts at "usage unavailable".
 
     ``fable_probe``: those headers report Fable's weekly limit only on a
     Fable response, so also send a 1-output-token Fable request per poll and
@@ -221,6 +226,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "autoswitch", "activeProbeIntervalSeconds", "active_probe_interval_seconds",
+            "float", 30.0, 600.0,
+            help="Longest wait between header probes of the active account while it has a 5h window, in seconds",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),

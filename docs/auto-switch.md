@@ -51,6 +51,8 @@ When the usage API reports no `five_hour` window for an account (verified Ultra 
 
 Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
 
+The active account is checked at least every `autoswitch.activeProbeIntervalSeconds` (default 90, range 30–600) while it is a setup-token read through `usage.headerProbe` and has a 5-hour window. That probe is its only reading, and a 5-hour window shared by several machines can go from the escalation band to its limit between two normal checks. The loop only checks on its own ticks (`autoswitch.intervalSeconds`, 60 by default), so with both defaults the probes land about two minutes apart, at most 40 one-token Haiku requests an hour per machine; a shorter loop interval brings them closer to the setting. After a 429 the slower post-429 cadence applies, and no probe is sent before a refusal's `Retry-After` passes. A refused probe on the active account counts as at its limit, so it switches on that same check, inside the cooldown.
+
 ## When something fails
 
 It fails safe: if a usage check errors it keeps trusting the last-known numbers, for a bounded time, while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).

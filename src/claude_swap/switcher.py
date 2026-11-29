@@ -529,6 +529,10 @@ class ClaudeAccountSwitcher:
         self._usage_settings_cache: tuple[
             tuple[float | None, float | None], UsageSettings
         ] | None = None
+        # (settings mtimes, the interval), see _active_probe_interval_s.
+        self._active_probe_interval_cache: tuple[
+            tuple[float | None, float | None], float
+        ] | None = None
 
         # The credential storage layer (active + per-account backup stores, macOS
         # Keychain-vs-file routing, the per-process capability cache). Reads its
@@ -2167,6 +2171,18 @@ class ClaudeAccountSwitcher:
             return cache[1]
         loaded = load_usage_settings(self.backup_dir)
         self._usage_settings_cache = (mtime, loaded)
+        return loaded
+
+    def _active_probe_interval_s(self) -> float:
+        """``autoswitch.activeProbeIntervalSeconds`` from the settings files
+        (reloaded only when either changes). Read from the file even under a
+        hosted engine's pin: no ``cswap auto`` flag overrides it."""
+        mtime = settings_stamp(self.backup_dir)
+        cache = getattr(self, "_active_probe_interval_cache", None)
+        if cache is not None and cache[0] == mtime:
+            return cache[1]
+        loaded = load_settings(self.backup_dir).active_probe_interval_seconds
+        self._active_probe_interval_cache = (mtime, loaded)
         return loaded
 
     def _probe_options(self, last_usage: dict | None) -> dict:
@@ -6523,6 +6539,7 @@ class ClaudeAccountSwitcher:
         """
         now = self._usage_store.clock()
         threshold, weekly_threshold, models = self._poll_policy_inputs()
+        active_probe_interval_s = self._active_probe_interval_s()
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:
@@ -6539,6 +6556,7 @@ class ClaudeAccountSwitcher:
                 models=models,
                 recent_429=recent_429,
                 now=now,
+                active_probe_interval_s=active_probe_interval_s,
             )
         return plans
 
@@ -6550,9 +6568,12 @@ class ClaudeAccountSwitcher:
         usage is about to move. The deadline anchors on the last measurement
         (an already-old one comes due immediately, a never-measured account
         is left plan-less so nothing blocks its first fetch), and the next
-        poll is only ever pulled earlier, never pushed later. Best-effort by
-        contract: the switch this rides on has already committed, so a cache
-        hiccup here must not surface as a switch failure."""
+        poll is only ever pulled earlier, never pushed later. A header-probe
+        reading with a 5h window uses ``autoswitch.activeProbeIntervalSeconds``
+        when that is shorter (see ``poll_policy.plan_after_fetch``).
+        Best-effort by contract: the switch this rides on has already
+        committed, so a cache hiccup here must not surface as a switch
+        failure."""
         try:
             identities = {number: (email, org_uuid or "")}
             now = self._usage_store.clock()
@@ -6560,11 +6581,14 @@ class ClaudeAccountSwitcher:
             entry = self._usage_store.entries(identities).get(number)
             if entry is None or entry.fetched_at is None:
                 return
-            next_poll = max(now, entry.fetched_at + poll_policy.MIN_INTERVAL_S)
+            interval = poll_policy.MIN_INTERVAL_S
+            if poll_policy.probed_five_hour(entry.last_good):
+                interval = min(interval, self._active_probe_interval_s())
+            next_poll = max(now, entry.fetched_at + interval)
             if entry.next_poll_at is not None and entry.next_poll_at <= next_poll:
                 return
             self._usage_store.set_poll_plan(
-                {number: (next_poll, poll_policy.MIN_INTERVAL_S)}, identities
+                {number: (next_poll, interval)}, identities
             )
         except Exception as e:
             self._logger.warning(

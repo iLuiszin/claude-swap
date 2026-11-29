@@ -230,6 +230,78 @@ class TestPost429Aimd:
         )
 
 
+def _probed(pct5: float | None, pct7: float = 0.0, **extra) -> dict:
+    """A setup-token header-probe reading (``source: headers``)."""
+    usage: dict = {"seven_day": {"pct": pct7}, "source": "headers", **extra}
+    if pct5 is not None:
+        usage["five_hour"] = {"pct": pct5}
+    return usage
+
+
+class TestActiveProbeCap:
+    """``active_probe_interval_s`` caps the active account's cadence while
+    only the header probe measures its 5h window."""
+
+    CAP = 90.0
+
+    def _capped(self, **overrides):
+        kwargs = dict(
+            prev_interval_s=poll_policy.ACTIVE_MAX_INTERVAL_S,
+            prev_usage=_probed(40),
+            new_usage=_probed(40),
+            is_active=True,
+            active_probe_interval_s=self.CAP,
+        )
+        kwargs.update(overrides)
+        return _plan(**kwargs)
+
+    def test_an_unmoved_active_probe_reading_polls_at_the_cap(self):
+        next_poll, interval = self._capped()
+        assert interval == self.CAP
+        assert next_poll == pytest.approx(NOW + self.CAP)
+
+    def test_the_first_reading_is_capped_too(self):
+        _, interval = self._capped(prev_interval_s=None, prev_usage=None)
+        assert interval == self.CAP
+
+    def test_without_the_cap_the_active_decays_to_its_ceiling(self):
+        _, interval = self._capped(active_probe_interval_s=None)
+        assert interval == poll_policy.ACTIVE_MAX_INTERVAL_S
+
+    def test_the_cap_never_slows_the_urgent_cadence(self):
+        _, interval = self._capped(prev_usage=_probed(78), new_usage=_probed(82))
+        assert interval == poll_policy.URGENT_INTERVAL_S
+
+    def test_a_cap_above_the_planned_interval_changes_nothing(self):
+        _, interval = self._capped(active_probe_interval_s=600.0)
+        assert interval == poll_policy.ACTIVE_MAX_INTERVAL_S
+
+    def test_a_candidate_is_not_capped(self):
+        _, interval = self._capped(is_active=False)
+        assert interval == poll_policy.ACTIVE_MAX_INTERVAL_S * 1.5
+
+    def test_an_endpoint_reading_is_not_capped(self):
+        _, interval = self._capped(prev_usage=_usage(40), new_usage=_usage(40))
+        assert interval == poll_policy.ACTIVE_MAX_INTERVAL_S
+
+    def test_a_reading_without_a_5h_window_is_not_capped(self):
+        _, interval = self._capped(
+            prev_usage=_probed(None, 40), new_usage=_probed(None, 40)
+        )
+        assert interval == poll_policy.ACTIVE_MAX_INTERVAL_S
+
+    def test_a_recent_429_keeps_the_post_429_floor(self):
+        _, interval = self._capped(recent_429=True)
+        assert interval == pytest.approx(
+            poll_policy.ACTIVE_MAX_INTERVAL_S * poll_policy.POST_429_BACKOFF_MULT
+        )
+
+    def test_a_rejected_reading_keeps_the_exhausted_cadence(self):
+        rejected = _probed(40, rejected={"retry_after_s": 600.0, "resets_at": None})
+        _, interval = self._capped(new_usage=rejected)
+        assert interval == poll_policy.EXHAUSTED_INTERVAL_S
+
+
 class TestResetCapping:
     def _iso(self, ts: float) -> str:
         return (

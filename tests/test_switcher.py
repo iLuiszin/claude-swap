@@ -1495,6 +1495,86 @@ class TestSetupTokenHeaderProbeWiring:
             switcher._collect_usage_entries([self._info()], fetch)
         assert len(urls) == 2
 
+    def _active_info(self) -> tuple:
+        return (3, "setup-token-3@token.local", "", "", True, self.CREDS, "")
+
+    @staticmethod
+    def _probe_ok(now: int):
+        ok = MagicMock()
+        ok.headers = {
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-5h-utilization": "0.4",
+            "anthropic-ratelimit-unified-5h-reset": str(now + 3 * 3600),
+            "anthropic-ratelimit-unified-7d-utilization": "0.2",
+            "anthropic-ratelimit-unified-7d-reset": str(now + 4 * 86400),
+        }
+        ok.__enter__ = lambda s: s
+        ok.__exit__ = MagicMock(return_value=False)
+        return ok
+
+    def test_the_active_probe_runs_at_the_active_probe_interval(
+        self, temp_home: Path
+    ):
+        """The engine's scheduled collect probes the active setup-token
+        account again once its capped plan is due, inside the serve TTL;
+        ``autoswitch.activeProbeIntervalSeconds`` sets that plan."""
+        switcher, clock, urls, fake = self._probe_switcher(
+            self._probe_ok(int(time.time()))
+        )
+        start = clock["now"]
+        info = [self._active_info()]
+        with patch.object(switcher, "_live_session_pids", return_value=[]), \
+             patch("claude_swap.oauth.urllib.request.urlopen", side_effect=fake):
+            first = switcher._collect_usage_entries(info, {"3"}, scheduled=True)["3"]
+            assert first.poll_interval_s == 90.0
+            clock["now"] = start + 60
+            switcher._collect_usage_entries(info, {"3"}, scheduled=True)
+            assert len(urls) == 1
+            clock["now"] = start + 100
+            second = switcher._collect_usage_entries(info, {"3"}, scheduled=True)["3"]
+            assert len(urls) == 2
+            set_setting(
+                switcher.backup_dir, "autoswitch.activeProbeIntervalSeconds", "120"
+            )
+            path = settings_path(switcher.backup_dir)
+            os.utime(path, (time.time() + 5, time.time() + 5))
+            clock["now"] = start + 200
+            third = switcher._collect_usage_entries(info, {"3"}, scheduled=True)["3"]
+        assert second.poll_interval_s == 90.0
+        assert len(urls) == 3
+        assert third.poll_interval_s == 120.0
+        assert third.next_poll_at == pytest.approx(start + 200 + 120, rel=0, abs=13)
+
+    def test_the_active_probe_waits_out_a_rejection_retry_after(
+        self, temp_home: Path
+    ):
+        """The active-account cap never probes inside a refusal's Retry-After."""
+        now = int(time.time())
+        rejected = self._probe_429({
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-5h-utilization": "0.2",
+            "anthropic-ratelimit-unified-5h-reset": str(now + 3600),
+            "anthropic-ratelimit-unified-7d-utilization": "0.3",
+            "anthropic-ratelimit-unified-7d-reset": str(now + 86400),
+            "Retry-After": "1800",
+        })
+        switcher, clock, urls, fake = self._probe_switcher(rejected)
+        start = clock["now"]
+        info = [self._active_info()]
+        with patch.object(switcher, "_live_session_pids", return_value=[]), \
+             patch("claude_swap.oauth.urllib.request.urlopen", side_effect=fake):
+            first = switcher._collect_usage_entries(info, {"3"}, scheduled=True)["3"]
+            assert first.backoff_until == start + 1800
+            assert oauth.account_headroom(first.decision_value()) == 0.0
+            for elapsed in (91, 600, 1799):
+                clock["now"] = start + elapsed
+                switcher._collect_usage_entries(info, {"3"}, scheduled=True)
+                switcher._collect_usage_entries(info, {"3"})
+            assert len(urls) == 1
+            clock["now"] = start + 1801
+            switcher._collect_usage_entries(info, {"3"}, scheduled=True)
+        assert len(urls) == 2
+
     def test_probe_off_sends_no_request_and_says_why(self, temp_home: Path):
         switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
@@ -2348,6 +2428,29 @@ class TestListAccountsUsage:
         switcher._replan_new_active("2", "b@x.com", "")
         entry = store.entries(ident2)["2"]
         assert entry.next_poll_at <= time_mod.time() + 1
+
+    def test_replan_new_active_uses_the_active_probe_interval(
+        self, temp_home: Path, mock_claude_config: Path
+    ):
+        """A header-probe reading with a 5h window comes due at
+        ``autoswitch.activeProbeIntervalSeconds``, not the 180s floor."""
+        import time as time_mod
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        ident = {"1": ("a@x.com", "")}
+        store = switcher._usage_store
+        store.record({"1": FetchRecord(usage={
+            "five_hour": {"pct": 80},
+            "seven_day": {"pct": 10},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+        })}, ident)
+        store.set_poll_plan({"1": (time_mod.time() + 600.0, 600.0)}, ident)
+
+        switcher._replan_new_active("1", "a@x.com", "")
+        entry = store.entries(ident)["1"]
+        assert entry.poll_interval_s == 90.0
+        assert entry.next_poll_at <= time_mod.time() + 91
 
     def test_replan_new_active_failure_is_logged_not_raised(
         self, temp_home: Path, mock_claude_config: Path, caplog

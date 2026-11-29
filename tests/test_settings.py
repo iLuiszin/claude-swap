@@ -89,6 +89,19 @@ class TestLoadSettings:
         assert loaded.hysteresis_pct == 0.0
         assert loaded.unhealthy_ticks == 1
 
+    def test_active_probe_interval_defaults_and_clamps(self, tmp_path: Path):
+        assert load_settings(tmp_path).active_probe_interval_seconds == 90.0
+        for raw, expected in ((5, 30.0), (100000, 600.0), (120, 120.0)):
+            settings_path(tmp_path).write_text(json.dumps({
+                "autoswitch": {"activeProbeIntervalSeconds": raw}
+            }))
+            assert load_settings(tmp_path).active_probe_interval_seconds == expected
+        assert set_setting(
+            tmp_path, "autoswitch.activeProbeIntervalSeconds", "45"
+        ) == 45.0
+        with pytest.raises(ConfigError, match="between 30 and 600"):
+            set_setting(tmp_path, "autoswitch.activeProbeIntervalSeconds", "10")
+
     def test_bad_types_fall_back_to_defaults(self, tmp_path: Path):
         settings_path(tmp_path).write_text(json.dumps({
             "autoswitch": {"threshold": "high", "includeApiKeyAccounts": 1}

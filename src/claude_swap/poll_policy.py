@@ -250,6 +250,15 @@ def scoped_probe_paused(row: dict, now: float) -> bool:
     return reset_ts is None or now < reset_ts
 
 
+def probed_five_hour(usage: dict | None) -> bool:
+    """Whether a reading came from the setup-token header probe
+    (``source: headers``) and carries a 5h utilization."""
+    if not isinstance(usage, dict) or usage.get("source") != oauth.USAGE_SOURCE_HEADERS:
+        return False
+    window = usage.get("five_hour")
+    return isinstance(window, dict) and isinstance(window.get("pct"), (int, float))
+
+
 def plan_after_fetch(
     *,
     prev_interval_s: float | None,
@@ -261,6 +270,7 @@ def plan_after_fetch(
     recent_429: bool,
     now: float,
     weekly_threshold: float | None = None,
+    active_probe_interval_s: float | None = None,
     rng: Callable[[], float] = random.random,
 ) -> tuple[float, float]:
     """``(next_poll_at, interval_s)`` for an account just fetched successfully.
@@ -278,6 +288,16 @@ def plan_after_fetch(
     reset (+ ``RESET_SLACK_S``). An at-limit account keeps a bounded slow
     poll instead of sleeping until that reset, so an early provider-side
     quota grant is observed and its decision-grade status stays current.
+
+    ``active_probe_interval_s`` (``autoswitch.activeProbeIntervalSeconds``)
+    caps the interval of the active account while its reading is a header
+    probe's with a 5h window (:func:`probed_five_hour`). Such an account has
+    no other reading, and its 5h window can run from the escalation band to
+    100% inside one normal interval when several machines and sessions share
+    it: Claude Code's requests are then refused until the next probe sees the
+    refusal. The cap lowers the interval only. It yields to a recent 429 (the
+    post-429 floor and its AIMD growth stay) and to an exhausted reading,
+    and the store's Retry-After backoff gates the fetch whatever the plan.
     """
     default = MIN_INTERVAL_S if is_active else CANDIDATE_DEFAULT_INTERVAL_S
     ceiling = ACTIVE_MAX_INTERVAL_S if is_active else CANDIDATE_MAX_INTERVAL_S
@@ -317,6 +337,12 @@ def plan_after_fetch(
         # budget. Floored at POST_429_MIN_INTERVAL_S for the first 429.
         increased = max(base * POST_429_BACKOFF_MULT, POST_429_MIN_INTERVAL_S)
         interval = min(POST_429_MAX_INTERVAL_S, max(interval, increased))
+    elif (
+        is_active
+        and active_probe_interval_s is not None
+        and probed_five_hour(new_usage)
+    ):
+        interval = min(interval, active_probe_interval_s)
 
     headroom = oauth.account_headroom(new_usage, models)
     if headroom is not None and headroom <= 0:

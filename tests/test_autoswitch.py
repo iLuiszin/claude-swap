@@ -7972,6 +7972,28 @@ class TestHeaderProbeReadings:
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 3
 
+    def test_a_rejected_active_probe_switches_on_the_same_tick(self, harness):
+        """A refused probe on the active account is an at-limit trigger
+        whatever its 5h/7d figures say: one tick, inside the cooldown."""
+        harness.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=harness.clock() - 10)
+        )
+        outcome = harness.tick_with_usage({
+            "1": _header_usage(
+                five_hour={"pct": 40.0},
+                seven_day={"pct": 10.0},
+                rejected={"retry_after_s": 900.0, "resets_at": _iso_at(
+                    harness.clock.now + 900
+                )},
+            ),
+            "2": _usage(10),
+            "3": _usage(50),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "at-limit"
+        assert harness.active_number() == 2
+
     def test_fable_switching_needs_the_fable_bucket(self, temp_home):
         h = EngineHarness(temp_home, model="Fable")
         h.seed(1, "a@example.com")
